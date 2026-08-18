@@ -24,6 +24,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from lipiddeconv.spec import UNSAT_FLAVOR2_F_OLD
+
 # Deconvolved isotopologue fractions span many orders of magnitude (KL's
 # epsilon floor in particular), and this whole pipeline mirrors a
 # float64 numpy reference -- enable x64 globally so gradients/optimization
@@ -53,9 +55,13 @@ def unpack(x: jnp.ndarray, space) -> dict:
     extra) built once per fit; iterating it in plain Python is fine since it
     doesn't depend on any traced value, only ``x``'s static offsets do.
     """
-    struct: dict = {"a": {}, "head": {}, "serine": None, "f_old": {}}
+    struct: dict = {"a": {}, "head": {}, "serine": None, "glycerol": None, "unsat_f_old": None, "f_old": {}}
     if space.fit_serine:
         struct["serine"] = {}
+    if space.fit_glycerol:
+        struct["glycerol"] = {}
+    if space.fit_unsat:
+        struct["unsat_f_old"] = {}
     for kind, key, offset, n_free, extra in space._blocks:
         block = x[offset : offset + n_free]
         if kind == "a":
@@ -64,6 +70,10 @@ def unpack(x: jnp.ndarray, space) -> dict:
             struct["head"][key] = simplex_forward(block)
         elif kind == "serine":
             struct["serine"][key] = simplex_forward(block)
+        elif kind == "glycerol":
+            struct["glycerol"][key] = simplex_forward(block)
+        elif kind == "unsat_f_old":
+            struct["unsat_f_old"][key] = [sigmoid(block[0]), sigmoid(block[1])]
         elif kind == "f_old":
             lipid, i = key
             struct["f_old"].setdefault(lipid, [])
@@ -164,19 +174,37 @@ def tail_mid(a, k: int, *, f_old=0.0, n_serine: int = 0, serine=None) -> jnp.nda
     return f_old * old_piece + (1.0 - f_old) * new_piece
 
 
-def lipid_mid(spec, a, head, *, serine=None, f_old=None) -> jnp.ndarray:
-    head = pad(jnp.asarray(head, dtype=jnp.float64), spec.head_carbons + 1)
+def unsat_effective_f_old(weights, f_old_01):
+    """Mirrors ``model.unsat_effective_f_old`` -- see its docstring."""
+    w0, w1, w2 = weights
+    f_old_0, f_old_1 = f_old_01
+    return w0 * f_old_0 + w1 * f_old_1 + w2 * UNSAT_FLAVOR2_F_OLD
+
+
+def lipid_mid(spec, a, head, *, serine=None, glycerol=None, unsat_f_old=None, f_old=None) -> jnp.ndarray:
+    head_pieces = [pad(jnp.asarray(head, dtype=jnp.float64), spec.head_carbons + 1)]
+    if spec.glycerol_carbons > 0:
+        glycerol_mid = (
+            delta(0, spec.glycerol_carbons + 1)
+            if glycerol is None
+            else pad(jnp.asarray(glycerol, dtype=jnp.float64), spec.glycerol_carbons + 1)
+        )
+        head_pieces.append(glycerol_mid)
 
     if len(spec.tails) == 0:
-        return normalize(head)
+        return normalize(convolve(*head_pieces))
 
     if f_old is None:
         f_old = [0.0] * len(spec.tails)
-    tail_pieces = [
-        tail_mid(a, k, f_old=f_old[i], n_serine=spec.backbone_for(i), serine=serine)
-        for i, k in enumerate(spec.tails)
-    ]
-    return normalize(convolve(*tail_pieces, head))
+    tail_pieces = []
+    for i, k in enumerate(spec.tails):
+        # unsat_weights_for(i) is a static Python value from a plain-Python
+        # LipidSpec, fixed pre-trace -- same jit-safe branch pattern as
+        # n_serine/backbone_for above.
+        uw = spec.unsat_weights_for(i)
+        fo = unsat_effective_f_old(uw, unsat_f_old if unsat_f_old is not None else (0.0, 0.0)) if uw is not None else f_old[i]
+        tail_pieces.append(tail_mid(a, k, f_old=fo, n_serine=spec.backbone_for(i), serine=serine))
+    return normalize(convolve(*tail_pieces, *head_pieces))
 
 
 # ---------------------------------------------------------------------------
@@ -198,11 +226,15 @@ def _prepare_groups(groups):
 
 def _predict(struct: dict, spec, lipid_id: str, sample_id: str) -> jnp.ndarray:
     serine = struct["serine"][sample_id] if struct["serine"] is not None else None
+    glycerol = struct["glycerol"][sample_id] if struct["glycerol"] is not None else None
+    unsat_f_old = struct["unsat_f_old"][sample_id] if struct["unsat_f_old"] is not None else None
     return lipid_mid(
         spec,
         struct["a"][sample_id],
-        struct["head"][spec.head_class],
+        struct["head"][lipid_id],
         serine=serine,
+        glycerol=glycerol,
+        unsat_f_old=unsat_f_old,
         f_old=struct["f_old"].get(lipid_id),
     )
 

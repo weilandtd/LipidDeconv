@@ -1,13 +1,19 @@
 """Fit the forward model to LC/MS labeling data.
 
-Fits one acetyl-CoA MID per sample, one head-group MID per head-group
-class, and one old/new fraction (``f_old``) per (lipid, tail), jointly
-across every lipid in a :class:`~lipiddeconv.io.Dataset` -- sharing ``a``
-across many tail lengths and ``head`` across many lipids of one class is
-what makes the system identifiable at all (see the plan's identifiability
-notes). A dataset with any sphingoid-base (``LipidSpec.backbone``) tails
+Fits one acetyl-CoA MID per sample, one head-group MID **per lipid** (not
+shared across a head class -- see ``LipidSpec.head_class``'s docstring), and
+one old/new fraction (``f_old``) per (lipid, tail), jointly across every
+lipid in a :class:`~lipiddeconv.io.Dataset` -- sharing ``a`` across many
+tail lengths (and the desaturation-flavor pools across many flavor-split
+tails, see below) is what makes the system identifiable at all despite the
+head pool no longer being shared (see the plan's identifiability notes). A
+dataset with any sphingoid-base (``LipidSpec.backbone``) tails
 additionally fits one serine-pool MID per sample, shared the same way ``a``
-is.
+is. A dataset with any glycerolipids (``LipidSpec.glycerol_carbons``)
+additionally fits one glycerol-pool MID per sample, shared the same way. A
+dataset with any flavor-split long-chain tails (``LipidSpec.unsat_weights``)
+additionally fits one shared ``(f_old_0, f_old_1)`` desaturation-flavor pool
+per sample.
 
 The objective (``FitConfig.loss_kind``) is either plain weighted least
 squares or a robust (epsilon-floored) KL divergence between the observed and
@@ -19,9 +25,12 @@ Typical use::
 
     result = fit(dataset)
     result.acetyl_coa_table()    # inferred acetyl-CoA MID per sample
-    result.head_group_table()    # inferred head-group MID per class
+    result.head_group_table()    # inferred head-group MID per lipid
     result.serine_table()        # inferred serine-pool MID per sample (backbone tails only)
-    result.composition_table()   # per-lipid, per-tail old/new fraction
+    result.glycerol_table()      # inferred glycerol-pool MID per sample (glycerolipids only)
+    result.unsat_f_old_table()   # inferred (f_old_0, f_old_1) desaturation-flavor pool per sample
+    result.composition_table()   # per-sample, per-lipid, per-tail old/new fraction and pool
+    result.predictions_table()   # observed vs. predicted mole fraction per observed mass channel
     boot = bootstrap_fit(dataset)  # confidence intervals via replicate resampling
 """
 
@@ -37,7 +46,7 @@ import pandas as pd
 
 from lipiddeconv import _jax_objective
 from lipiddeconv.io import Dataset
-from lipiddeconv.model import lipid_mid
+from lipiddeconv.model import dominant_unsat_flavor, lipid_mid, unsat_effective_f_old
 from lipiddeconv.params import _LOGIT_BOUND, ParamSpace
 
 
@@ -101,13 +110,48 @@ class FitResult:
         """Predicted MID for one (lipid, sample) under the fitted parameters."""
         spec = self.dataset.specs[lipid_id]
         serine = self.struct["serine"][sample_id] if self.struct["serine"] is not None else None
+        glycerol = self.struct["glycerol"][sample_id] if self.struct["glycerol"] is not None else None
+        unsat_f_old = self.struct["unsat_f_old"][sample_id] if self.struct["unsat_f_old"] is not None else None
         return lipid_mid(
             spec,
             self.struct["a"][sample_id],
-            self.struct["head"][spec.head_class],
+            self.struct["head"][lipid_id],
             serine=serine,
+            glycerol=glycerol,
+            unsat_f_old=unsat_f_old,
             f_old=self.struct["f_old"].get(lipid_id),
         )
+
+    def predictions_table(self) -> pd.DataFrame:
+        """Observed vs. predicted mole fraction per (sample, lipid, mass channel), tidy long format.
+
+        One row per *observed* mass channel only (not the full
+        ``0..total_carbons`` range ``predict()`` returns) -- the same
+        comparison ``plot.plot_fit`` draws for one (lipid, sample) pair at a
+        time, tabulated across every (lipid, sample) in the fit at once.
+        Raw per-replicate rows sharing one (lipid_id, sample_id) are
+        averaged first, same as ``plot_fit``, so a duplicated mass channel
+        doesn't produce more than one row here.
+        """
+        rows = []
+        for (lipid_id, sample_id), grp in self.dataset.observations.groupby(["lipid_id", "sample_id"], sort=False):
+            if grp["mass"].duplicated().any():
+                grp = grp.groupby("mass", as_index=False)["value"].mean()
+            pred = self.predict(lipid_id, sample_id)
+            for mass, observed in zip(grp["mass"], grp["value"]):
+                mass = int(mass)
+                rows.append(
+                    {
+                        "sample_id": sample_id,
+                        "lipid_id": lipid_id,
+                        "mass": mass,
+                        "observed": observed,
+                        "predicted": pred[mass],
+                    }
+                )
+        df = pd.DataFrame(rows)
+        df["residual"] = df["predicted"] - df["observed"]
+        return df
 
     def acetyl_coa_table(self) -> pd.DataFrame:
         """Inferred acetyl-CoA MID per sample, tidy long format."""
@@ -131,27 +175,89 @@ class FitResult:
                     rows.append({"sample_id": sample, "mass": i, "value": p})
         return pd.DataFrame(rows)
 
+    def glycerol_table(self) -> pd.DataFrame:
+        """Inferred glycerol-pool MID per sample, tidy long format.
+
+        Empty if the dataset has no glycerolipid (``LipidSpec.glycerol_carbons``)
+        lipids -- no glycerol pool is fit in that case.
+        """
+        rows = []
+        if self.struct["glycerol"] is not None:
+            for sample, mid in self.struct["glycerol"].items():
+                for i, p in enumerate(mid):
+                    rows.append({"sample_id": sample, "mass": i, "value": p})
+        return pd.DataFrame(rows)
+
+    def unsat_f_old_table(self) -> pd.DataFrame:
+        """Inferred shared desaturation-flavor old-fraction per sample, tidy long format.
+
+        Columns: ``sample_id``, ``flavor`` (``0`` = saturated, ``1`` =
+        monounsaturated), ``value``. Flavor ``2`` (2+ double bonds) is
+        deliberately not included here -- it's a fixed constant
+        (``lipiddeconv.spec.UNSAT_FLAVOR2_F_OLD``), not something this fit
+        estimates. Empty if the dataset has no flavor-split
+        (``LipidSpec.unsat_weights``) tails -- no such pool is fit in that
+        case.
+        """
+        rows = []
+        if self.struct["unsat_f_old"] is not None:
+            for sample, (fo0, fo1) in self.struct["unsat_f_old"].items():
+                rows.append({"sample_id": sample, "flavor": 0, "value": fo0})
+                rows.append({"sample_id": sample, "flavor": 1, "value": fo1})
+        return pd.DataFrame(rows)
+
     def head_group_table(self) -> pd.DataFrame:
-        """Inferred head-group MID per head-group class, tidy long format."""
+        """Inferred head-group MID per lipid, tidy long format.
+
+        Each lipid is independently fit its own head-group MID (not shared
+        across a head class -- see ``LipidSpec.head_class``'s docstring), so
+        ``lipid_id`` is the actual key here; ``head_class`` is included as a
+        descriptive grouping column (e.g. for faceting a plot by class --
+        see ``plot.plot_head_groups``), not because lipids of one class
+        share a pool.
+        """
         rows = [
-            {"head_class": cls, "mass": i, "value": p}
-            for cls, mid in self.struct["head"].items()
+            {"lipid_id": lipid, "head_class": self.dataset.specs[lipid].head_class, "mass": i, "value": p}
+            for lipid, mid in self.struct["head"].items()
             for i, p in enumerate(mid)
         ]
         return pd.DataFrame(rows)
 
     def composition_table(self) -> pd.DataFrame:
-        """Per (lipid, tail) 'how was it made': fraction old/pre-existing vs. freshly assembled.
+        """Per (sample, lipid, tail): effective old-fraction and which pool it draws from.
 
-        ``old_fraction`` is ``f_old`` for that tail; the freshly-assembled
-        fraction is ``1 - old_fraction`` and draws entirely from the
-        sample's shared acetyl-CoA pool (see ``model.lipid_mid``).
+        For an ordinary tail, ``old_fraction`` is its own independently-fit
+        ``f_old`` (the same value across every sample in this fit -- ``f_old``
+        has no per-sample structure of its own). For a flavor-split tail
+        (``LipidSpec.unsat_weights``), it's the *effective* old-fraction
+        derived from the tail's fixed flavor weights and this sample's
+        shared ``(f_old_0, f_old_1)`` pool (``model.unsat_effective_f_old``)
+        -- **not** the tail's own ``f_old`` free-parameter slot, which the
+        forward model never references for these tails (see
+        ``model.lipid_mid``'s docstring) and so would be meaningless to
+        report; the freshly-assembled fraction is always ``1 - old_fraction``.
+
+        ``pool`` names which underlying parameter ``old_fraction`` came
+        from: ``"f_old"`` for an ordinary tail, ``"unsat:0"``/``"unsat:1"``/
+        ``"unsat:2"`` for a flavor-split one (``model.dominant_unsat_flavor``
+        picks the label when a tail's weights aren't purely one flavor).
         """
-        rows = [
-            {"lipid_id": lipid, "tail": i, "old_fraction": fo}
-            for lipid, fs in self.struct["f_old"].items()
-            for i, fo in enumerate(fs)
-        ]
+        rows = []
+        for lipid, f_olds in self.struct["f_old"].items():
+            spec = self.dataset.specs[lipid]
+            for sample in self.struct["a"]:
+                unsat_f_old = self.struct["unsat_f_old"][sample] if self.struct["unsat_f_old"] is not None else (0.0, 0.0)
+                for i, fo in enumerate(f_olds):
+                    uw = spec.unsat_weights_for(i)
+                    if uw is not None:
+                        old_fraction = unsat_effective_f_old(uw, unsat_f_old)
+                        pool = f"unsat:{dominant_unsat_flavor(uw)}"
+                    else:
+                        old_fraction = fo
+                        pool = "f_old"
+                    rows.append(
+                        {"sample_id": sample, "lipid_id": lipid, "tail": i, "pool": pool, "old_fraction": old_fraction}
+                    )
         return pd.DataFrame(rows)
 
     def param_names(self) -> list[str]:
@@ -190,16 +296,10 @@ def build_param_space(dataset: Dataset, config: FitConfig) -> ParamSpace:
     lipid_ids = sorted(obs_lipids)
     sample_ids = sorted(dataset.observations["sample_id"].unique())
 
-    head_classes: dict[str, int] = {}
-    for lipid in lipid_ids:
-        spec = dataset.specs[lipid]
-        prev = head_classes.get(spec.head_class)
-        if prev is not None and prev != spec.head_carbons:
-            raise ValueError(
-                f"head class '{spec.head_class}' has inconsistent head_carbons across lipids "
-                f"({prev} vs {spec.head_carbons} for '{lipid}')"
-            )
-        head_classes[spec.head_class] = spec.head_carbons
+    # One head MID per lipid -- no cross-lipid consistency check needed
+    # (unlike the old per-head-class pool), since each lipid's head block is
+    # sized from its own head_carbons alone.
+    lipid_head_carbons: dict[str, int] = {lipid: dataset.specs[lipid].head_carbons for lipid in lipid_ids}
 
     tail_counts: dict[str, int] = {}
     serine_lengths: set[int] = set()
@@ -219,13 +319,32 @@ def build_param_space(dataset: Dataset, config: FitConfig) -> ParamSpace:
         )
     serine_length = serine_lengths.pop() if serine_lengths else None
 
+    glycerol_lengths: set[int] = set()
+    for lipid in lipid_ids:
+        spec = dataset.specs[lipid]
+        if spec.glycerol_carbons > 0:
+            glycerol_lengths.add(spec.glycerol_carbons)
+
+    if len(glycerol_lengths) > 1:
+        raise ValueError(
+            f"dataset has glycerolipids with inconsistent glycerol-backbone carbon counts "
+            f"{sorted(glycerol_lengths)} -- a single shared glycerol pool per sample requires "
+            "every glycerolipid to draw the same number of glycerol carbons"
+        )
+    glycerol_length = glycerol_lengths.pop() if glycerol_lengths else None
+
+    fit_unsat = any(dataset.specs[lipid].unsat_weights for lipid in lipid_ids)
+
     return ParamSpace(
         sample_ids=sample_ids,
-        head_classes=head_classes,
+        lipid_head_carbons=lipid_head_carbons,
         lipid_ids=lipid_ids,
         tail_counts=tail_counts,
         fit_serine=serine_length is not None,
         serine_length=serine_length,
+        fit_glycerol=glycerol_length is not None,
+        glycerol_length=glycerol_length,
+        fit_unsat=fit_unsat,
     )
 
 
@@ -387,12 +506,18 @@ def bootstrap_fit(
         for sample, mid in struct["a"].items():
             for i, p in enumerate(mid):
                 record[f"a[{sample}][M+{i}]"] = p
-        for cls, mid in struct["head"].items():
+        for lipid, mid in struct["head"].items():
             for i, p in enumerate(mid):
-                record[f"head[{cls}][M+{i}]"] = p
+                record[f"head[{lipid}][M+{i}]"] = p
         for sample, mid in (struct["serine"] or {}).items():
             for i, p in enumerate(mid):
                 record[f"serine[{sample}][M+{i}]"] = p
+        for sample, mid in (struct["glycerol"] or {}).items():
+            for i, p in enumerate(mid):
+                record[f"glycerol[{sample}][M+{i}]"] = p
+        for sample, (fo0, fo1) in (struct["unsat_f_old"] or {}).items():
+            record[f"unsat_f_old[{sample}][0]"] = fo0
+            record[f"unsat_f_old[{sample}][1]"] = fo1
         for lipid, fs in struct["f_old"].items():
             for i, fo in enumerate(fs):
                 record[f"f_old[{lipid}][{i}]"] = fo

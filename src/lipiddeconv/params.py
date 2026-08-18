@@ -8,9 +8,13 @@ mapped to its constrained form inside the model call.
 
 :class:`ParamSpace` is the piece that decides, once per :class:`~lipiddeconv.io.Dataset`,
 *which* parameters actually need to be free -- one acetyl-CoA MID per
-sample, one head-group MID per head-group class, an optional shared serine
-MID per sample (only if the dataset has any sphingoid-base tails), and one
-``f_old`` scalar per (lipid, tail).
+sample, one head-group MID **per lipid** (not shared across a head class --
+see ``LipidSpec.head_class``'s docstring), an optional shared serine MID per
+sample (only if the dataset has any sphingoid-base tails), an optional
+shared glycerol MID per sample (only if the dataset has any glycerolipids),
+an optional shared pair of desaturation-flavor old-fractions per sample
+(only if the dataset has any flavor-split tails -- see
+``LipidSpec.unsat_weights``), and one ``f_old`` scalar per (lipid, tail).
 """
 
 from __future__ import annotations
@@ -55,11 +59,14 @@ class ParamSpace:
     """
 
     sample_ids: list[str]
-    head_classes: dict[str, int]  # head_class -> head_carbons
+    lipid_head_carbons: dict[str, int]  # lipid_id -> head_carbons -- one head MID per lipid, not per class
     lipid_ids: list[str]
     tail_counts: dict[str, int]  # lipid_id -> number of tails
     fit_serine: bool = False
     serine_length: int | None = None  # shared serine-pool carbon count, if fit_serine
+    fit_glycerol: bool = False
+    glycerol_length: int | None = None  # shared glycerol-pool carbon count, if fit_glycerol
+    fit_unsat: bool = False  # shared (f_old_0, f_old_1) desaturation-flavor pool per sample, if any flavor-split tails
 
     _blocks: list[tuple] = field(default_factory=list, repr=False)
     _size: int = field(default=0, repr=False)
@@ -78,8 +85,14 @@ class ParamSpace:
         if self.fit_serine:
             for s in self.sample_ids:
                 add("serine", s, self.serine_length)  # (serine_length+1)-simplex -> serine_length free reals
-        for cls, h in self.head_classes.items():
-            add("head", cls, h)  # (h+1)-simplex -> h free reals
+        if self.fit_glycerol:
+            for s in self.sample_ids:
+                add("glycerol", s, self.glycerol_length)  # (glycerol_length+1)-simplex -> glycerol_length free reals
+        if self.fit_unsat:
+            for s in self.sample_ids:
+                add("unsat_f_old", s, 2)  # (f_old_0, f_old_1) -- independent [0,1] scalars, not a simplex
+        for lipid, h in self.lipid_head_carbons.items():
+            add("head", lipid, h)  # (h+1)-simplex -> h free reals, one per lipid
         for lipid in self.lipid_ids:
             for i in range(self.tail_counts[lipid]):
                 add("f_old", (lipid, i), 1)  # unit interval -> 1 free real
@@ -102,9 +115,13 @@ class ParamSpace:
 
     def unpack(self, x: np.ndarray) -> dict:
         x = np.asarray(x, dtype=float)
-        struct: dict = {"a": {}, "head": {}, "serine": None, "f_old": {}}
+        struct: dict = {"a": {}, "head": {}, "serine": None, "glycerol": None, "unsat_f_old": None, "f_old": {}}
         if self.fit_serine:
             struct["serine"] = {}
+        if self.fit_glycerol:
+            struct["glycerol"] = {}
+        if self.fit_unsat:
+            struct["unsat_f_old"] = {}
         for kind, key, offset, n_free, extra in self._blocks:
             block = x[offset : offset + n_free]
             if kind == "a":
@@ -113,6 +130,10 @@ class ParamSpace:
                 struct["head"][key] = simplex_forward(block)
             elif kind == "serine":
                 struct["serine"][key] = simplex_forward(block)
+            elif kind == "glycerol":
+                struct["glycerol"][key] = simplex_forward(block)
+            elif kind == "unsat_f_old":
+                struct["unsat_f_old"][key] = [sigmoid(float(block[0])), sigmoid(float(block[1]))]
             elif kind == "f_old":
                 lipid, i = key
                 struct["f_old"].setdefault(lipid, [])
@@ -125,6 +146,8 @@ class ParamSpace:
         a: dict[str, np.ndarray],
         head: dict[str, np.ndarray],
         serine: dict[str, np.ndarray] | None = None,
+        glycerol: dict[str, np.ndarray] | None = None,
+        unsat_f_old: dict[str, tuple[float, float]] | None = None,
         f_old: dict[str, list[float]] | None = None,
     ) -> np.ndarray:
         """Pack a structured initial guess into a flat vector (inverse of :meth:`unpack`).
@@ -144,6 +167,15 @@ class ParamSpace:
                 default[0] = 1.0
                 src = (serine or {}).get(key, default)
                 x[offset : offset + n_free] = simplex_inverse(src)
+            elif kind == "glycerol":
+                default = np.zeros(self.glycerol_length + 1)
+                default[0] = 1.0
+                src = (glycerol or {}).get(key, default)
+                x[offset : offset + n_free] = simplex_inverse(src)
+            elif kind == "unsat_f_old":
+                src = (unsat_f_old or {}).get(key, (0.0, 0.0))
+                x[offset] = logit(float(src[0]))
+                x[offset + 1] = logit(float(src[1]))
             elif kind == "f_old":
                 lipid, i = key
                 f = f_old.get(lipid, [1e-6] * (i + 1))[i]
