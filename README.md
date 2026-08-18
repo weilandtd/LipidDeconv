@@ -21,9 +21,9 @@ lipid              =  tail_1 ⊛ tail_2 ⊛ ... ⊛ head_group
 `f_old` is fit independently per (lipid, tail) -- different fatty acid species can have
 very different turnover rates -- but the "new" fraction of every tail in a sample draws
 from the same shared acetyl-CoA pool, exactly like acetyl-CoA is a common pool in real
-cell biochemistry. Head-group labeling can come from many metabolic origins, so it's
-treated as a free, fitted MID of its own rather than derived from a mechanism, with no
-old/new split of its own.
+cell biochemistry. Head-group labeling can come from many metabolic origins and differs
+lipid to lipid, so it's fit as its own free MID **per lipid** (not shared across lipids
+of the same class), with no old/new split of its own.
 
 See [`src/lipiddeconv/model.py`](src/lipiddeconv/model.py) for the full docstring
 walkthrough of the math.
@@ -56,7 +56,9 @@ import pandas as pd
 from lipiddeconv import FitConfig, LipidSpec, fit, load_long_format
 
 specs = {
-    "PC(16:0/18:1)": LipidSpec("PC(16:0/18:1)", tails=[16, 18], head_carbons=8, head_class="PC"),
+    "PC(16:0/18:1)": LipidSpec(
+        "PC(16:0/18:1)", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3
+    ),
     # ... one LipidSpec per lipid in your data; parse_lipid_name() covers the common case
 }
 raw = pd.read_excel("your_labeling_data.xlsx")
@@ -64,21 +66,25 @@ dataset = load_long_format(raw, specs)
 
 result = fit(dataset, FitConfig())
 result.acetyl_coa_table()    # inferred acetyl-CoA MID per sample
-result.head_group_table()    # inferred head-group MID per class
+result.head_group_table()    # inferred head-group MID per lipid
 result.serine_table()        # inferred serine-pool MID per sample (only if any lipid has a backbone tail)
-result.composition_table()   # "how was each tail made" -- per-lipid, per-tail old/new fraction
+result.glycerol_table()      # inferred glycerol-pool MID per sample (only if any lipid has a glycerol backbone)
+result.unsat_f_old_table()   # inferred (f_old_0, f_old_1) desaturation-flavor pool per sample (flavor-split tails only)
+result.composition_table()   # "how was each tail made" -- per-sample, per-lipid, per-tail old/new fraction and pool
 ```
 
 Walk through a full worked example, including simulating data, fitting it, checking the
 fit, and reading off bootstrap confidence intervals, in
-[`notebooks/demo.ipynb`](notebooks/demo.ipynb).
+[`notebooks/demo.ipynb`](notebooks/demo.ipynb). For a real-data run covering many
+species and every pool mechanism at once, see
+[`notebooks/panpedcan_lipid_inference.ipynb`](notebooks/panpedcan_lipid_inference.ipynb).
 
 ## Package layout
 
 | module | purpose |
 |---|---|
 | `mid.py` | MID convolution primitives (`convolve`, `conv_power`, `delta`, `normalize`) |
-| `spec.py` | `LipidSpec` (tail/head/backbone structure) and `parse_lipid_name` |
+| `spec.py` | `LipidSpec` (tail/head/backbone/glycerol/desaturation-flavor structure) and `parse_lipid_name` |
 | `model.py` | The forward model: `lipid_mid`, per-tail old/new mixture (`f_old`) |
 | `params.py` | Unconstrained <-> simplex parameter packing for the optimizer |
 | `infer.py` | `fit`, `bootstrap_fit`, `FitConfig`, `FitResult` |
@@ -95,15 +101,19 @@ fit, and reading off bootstrap confidence intervals, in
   acetyl-CoA pool, regardless of whether real biosynthesis used FAS alone or additionally
   involved an ELOVL elongase step. If you need that mechanistic distinction, it isn't
   currently supported.
-- **`f_old` is fit independently per (lipid, tail), with no coupling to the head group.**
-  That's a deliberate simplification (there's no single whole-lipid "this entire molecule
-  predates the tracer" parameter tying a tail's oldness to its own lipid's head), but it
-  means a single tail's own MID is sometimes not enough information to pin `f_old` down
-  tightly on its own -- especially under `loss_kind="kl"` (see `tests/test_infer.py`'s
-  `test_synthetic_recovery` for a concrete, measured example: individual per-tail `f_old`
-  recovery is noticeably less reliable than the shared acetyl-CoA/head-group pools under
-  KL loss). Look at `bootstrap_fit()` confidence intervals for `f_old` specifically before
-  trusting a single point estimate, more so than for the shared pools.
+- **`f_old` is fit independently per (lipid, tail), with no coupling to the head group,
+  and the head-group MID is fit independently per lipid too, with no coupling to other
+  lipids of the same class.** Both are deliberate simplifications (there's no single
+  whole-lipid "this entire molecule predates the tracer" parameter tying a tail's oldness
+  to its own lipid's head, and no assumption that same-class lipids' polar heads are
+  labeled identically), but it means a single lipid's own MID is often the *only*
+  information pinning down both its tails' `f_old` and its own head simplex -- especially
+  under `loss_kind="kl"` (see `tests/test_infer.py`'s `test_synthetic_recovery` for a
+  concrete, measured example: individual per-tail `f_old` and per-lipid head recovery are
+  both noticeably less reliable than the acetyl-CoA/serine/glycerol/desaturation-flavor
+  pools that *are* shared across many lipids, which is what keeps them identifiable at
+  all). Look at `bootstrap_fit()` confidence intervals for `f_old` and `head` specifically
+  before trusting a single point estimate, more so than for the shared pools.
 - **Sphingolipids (Cer, SM, HexCer) need a hand-built `LipidSpec`.** A sphingoid-base
   tail isn't a plain acetyl-CoA-derived tail -- serine palmitoyltransferase makes it via
   a decarboxylative condensation of serine with a fatty acyl-CoA: all 3 carbons of serine
@@ -118,12 +128,62 @@ fit, and reading off bootstrap confidence intervals, in
   `result.serine_table()`. See `demo.ipynb` section 8 for the mechanism.
   `parse_lipid_name` still rejects sphingolipid name strings, since it has no way to
   infer the serine-carbon count from a name alone.
+- **Glycerolipids' glycerol backbone is a separate, fitted `glycerol` pool, not part of
+  `head_carbons`.** Unlike serine, glycerol's 3 carbons aren't fused into either tail's
+  own chain -- they're a standalone unit esterified independently to each tail and to the
+  head group -- so they're convolved in alongside the head-group MID rather than appended
+  onto a tail (`LipidSpec.glycerol_carbons`, `model.lipid_mid`'s `glycerol=` argument).
+  It's nonetheless a *per-sample* shared pool, just like the acetyl-CoA and serine pools
+  (not per head-class like `head`) -- glycerol-3-phosphate is one common metabolic pool
+  regardless of which polar head a given lipid carries. `parse_lipid_name` sets this
+  automatically (`glycerol_carbons=3`) for every class it supports; `head_carbons` now
+  means only the carbons *after* the glycerol backbone (e.g. choline alone for PC, not
+  choline + glycerol). `fit()` automatically fits a glycerol-pool MID per sample whenever
+  the dataset has any glycerolipid, reported via `result.glycerol_table()`. See
+  `demo.ipynb` section 9. Two known, unaffected limitations of the same shape as the
+  sphingolipid one above: phosphatidylserine's own head-side serine, and
+  phosphatidylglycerol's head-side *second* glycerol, both still stay lumped into
+  `head_carbons` for now -- only the backbone glycerol (esterified to both tails) is
+  routed through this mechanism.
+- **A long-chain tail (>= 16 carbons) can split its `f_old` across three desaturation
+  flavors instead of being its own free parameter.** `LipidSpec.unsat_weights = {tail_index:
+  (w0, w1, w2)}` gives a *known, fixed* population split across `:0` (saturated), `:1`
+  (monounsaturated), and `:2` (2+ double bonds, i.e. polyunsaturated). `:0` and `:1` each
+  draw their old-fraction from a separate, fitted, **per-sample shared** pool (`f_old_0`,
+  `f_old_1` -- shared across every flavor-split tail in a sample, just like the
+  acetyl-CoA/serine/glycerol pools); `:2` is fixed at `spec.UNSAT_FLAVOR2_F_OLD = 1.0`
+  (always old, never fit) -- in this model a polyunsaturated tail is never freshly
+  synthesized, since FADS1/2 act on essential, diet-derived precursors rather than a
+  purely acetyl-CoA-derived route. Because every flavor shares the same old/new pieces,
+  a flavor-split tail's predicted MID collapses to one effective `f_old = w0*f_old_0 +
+  w1*f_old_1 + w2*1.0` (`model.unsat_effective_f_old`) -- **the weights must stay a fixed
+  input, not a free parameter**, or `f_old_0`/`f_old_1` become unidentifiable (any target
+  value is reachable by infinitely many weight/pool-value combinations). Fixed, known
+  weights break that degeneracy: several tails with *different* weight compositions,
+  sharing the same two pool values, jointly constrain them -- verified in
+  `tests/test_infer.py::test_fit_recovers_shared_unsat_pool_from_differently_weighted_tails`.
+  `fit()` automatically fits the shared pool per sample whenever the dataset has any
+  flavor-split tail, reported via `result.unsat_f_old_table()`. Tails below 16 carbons, or
+  simply omitted from `unsat_weights`, keep the ordinary single free per-tail `f_old`.
+- **`composition_table()` is per-(sample, lipid, tail), with a `pool` column.** A
+  flavor-split tail's `old_fraction` is now its *effective* old-fraction (derived from
+  `unsat_effective_f_old`, since the forward model never reads that tail's own `f_old`
+  free-parameter slot -- reporting it directly would be meaningless), which genuinely
+  varies by sample, so the table carries a `sample_id` column natively rather than
+  needing one added by the caller. `pool` names where `old_fraction` came from --
+  `"f_old"` for an ordinary tail, `"unsat:0"`/`"unsat:1"`/`"unsat:2"` for a flavor-split
+  one. `plot.plot_composition` colors each tail's "new" bar segment by `pool`;
+  `plot.plot_composition_by_pool` splits them into one subplot per pool for a clearer
+  view when a fit mixes several pools. Both take an optional `sample_id=` (required only
+  if `result` spans more than one sample).
 - **Odd-chain tails otherwise (non-backbone) are out of scope for v1** -- every ordinary
   tail must have an even carbon count.
 - **A head-group MID with many free channels can absorb misfit.** Always look at
   `result.correlation_matrix()` and, ideally, `bootstrap_fit()` confidence intervals
-  alongside point estimates -- don't trust a single fit blindly, especially for a head
-  class with few lipids sharing it.
+  alongside point estimates -- don't trust a single fit blindly, especially for a lipid
+  with few observed mass channels of its own (there's no other same-class lipid's data to
+  fall back on, since the head pool isn't shared -- see the `f_old`/head-group bullet
+  above).
 
 ## Tests
 
