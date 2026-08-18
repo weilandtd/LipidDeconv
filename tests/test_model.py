@@ -245,3 +245,192 @@ def test_backbone_lipid_mid_matches_jax_mirror():
     numpy_mid = lipid_mid(spec, a, head, serine=serine, f_old=f_old)
     jax_mid = np.asarray(_jax_objective.lipid_mid(spec, a, head, serine=serine, f_old=f_old))
     assert np.allclose(numpy_mid, jax_mid)
+
+
+# --- Glycerol backbone (glycerol-3-phosphate condensation) -----------------
+#
+# A glycerolipid's glycerol backbone is a distinct 3-carbon unit, esterified
+# independently to each tail and to the head group -- unlike serine, it's
+# not fused into either tail's own chain, so it's convolved in alongside
+# `head` (via the `glycerol` argument) rather than appended onto a tail.
+# It's still a per-sample shared pool though, just like the serine pool.
+
+
+def pc_glycerol_spec() -> LipidSpec:
+    return LipidSpec(
+        name="PC(16:0/18:1)", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3
+    )
+
+
+def test_glycerol_lipid_mid_length_and_sum():
+    spec = pc_glycerol_spec()
+    a = np.array([0.5, 0.3, 0.2])
+    n = spec.head_carbons + 1
+    head = np.full(n, 1.0 / n)
+    mid = lipid_mid(spec, a, head)
+    assert len(mid) == spec.total_carbons + 1
+    assert np.isclose(mid.sum(), 1.0)
+
+
+def test_glycerol_pool_omitted_defaults_unlabeled():
+    # Fully-labeled acetyl-CoA -> every acetyl-CoA-derived tail carbon is
+    # labeled; the glycerol pool defaults to unlabeled when omitted, so its
+    # 3 carbons stay unlabeled, as does the (unlabeled) head.
+    spec = pc_glycerol_spec()
+    head = delta(0, spec.head_carbons + 1)
+    mid = lipid_mid(spec, LABELED_ACOA, head)
+    n_acetyl_derived = 16 + 18  # 34
+    assert np.allclose(mid, delta(n_acetyl_derived, spec.total_carbons + 1))
+
+
+def test_glycerol_fully_labeled_pool_shifts_point_mass():
+    # A fully-labeled glycerol pool contributes its 3 carbons on top of the
+    # acetyl-CoA-derived ones -- this is the path that was previously
+    # inexpressible at all (there was no `glycerol` argument, and glycerol's
+    # carbons were inseparable from the head pool's own carbons).
+    spec = pc_glycerol_spec()
+    head = delta(0, spec.head_carbons + 1)
+    glycerol = delta(3, 4)  # fully labeled 3-carbon glycerol pool
+    mid = lipid_mid(spec, LABELED_ACOA, head, glycerol=glycerol)
+    n_labeled = 16 + 18 + 3  # 37
+    assert np.allclose(mid, delta(n_labeled, spec.total_carbons + 1))
+
+
+def test_glycerol_zero_tails_still_convolves():
+    # A head-group-only spec (no tails) with a glycerol backbone still needs
+    # to convolve the glycerol piece in -- exercises the early-return branch.
+    spec = LipidSpec(name="head_only", tails=[], head_carbons=2, head_class="X", glycerol_carbons=3)
+    head = delta(0, spec.head_carbons + 1)
+    glycerol = delta(3, 4)
+    mid = lipid_mid(spec, UNLABELED_ACOA, head, glycerol=glycerol)
+    assert np.allclose(mid, delta(3, spec.total_carbons + 1))
+
+
+def test_glycerol_lipid_mid_matches_jax_mirror():
+    # Pins the numpy/JAX implementations together for the glycerol-pool path
+    # specifically, since it's the newest and easiest to let drift.
+    from lipiddeconv import _jax_objective
+
+    spec = pc_glycerol_spec()
+    a = np.array([0.5, 0.1, 0.4])
+    n = spec.head_carbons + 1
+    head = np.linspace(0.3, 0.05, n)
+    head = head / head.sum()
+
+    glycerol = np.array([0.2, 0.3, 0.3, 0.2])
+    f_old = [0.3, 0.6]
+    numpy_mid = lipid_mid(spec, a, head, glycerol=glycerol, f_old=f_old)
+    jax_mid = np.asarray(_jax_objective.lipid_mid(spec, a, head, glycerol=glycerol, f_old=f_old))
+    assert np.allclose(numpy_mid, jax_mid)
+
+
+# --- Desaturation flavors (unsat_weights) -----------------------------------
+#
+# A long-chain tail (k >= UNSAT_MIN_CARBONS) can have its f_old decided by a
+# known, fixed superposition of 3 desaturation flavors instead of being its
+# own free parameter: :0 and :1 each draw an old-fraction from the sample's
+# shared (f_old_0, f_old_1) pool, :2 is fixed at UNSAT_FLAVOR2_F_OLD (always
+# old). Because every flavor shares the same old/new pieces, this collapses
+# exactly to one effective f_old per tail -- these tests pin that identity.
+
+
+def pc_unsat_spec(weights=(0.3, 0.5, 0.2)) -> LipidSpec:
+    return LipidSpec(
+        name="PC(16:0/18:1)",
+        tails=[16, 18],
+        head_carbons=5,
+        head_class="PC",
+        glycerol_carbons=3,
+        unsat_weights={1: weights},
+    )
+
+
+def test_unsat_effective_f_old_arithmetic():
+    from lipiddeconv.model import unsat_effective_f_old
+    from lipiddeconv.spec import UNSAT_FLAVOR2_F_OLD
+
+    fo = unsat_effective_f_old((0.3, 0.5, 0.2), (0.1, 0.4))
+    expected = 0.3 * 0.1 + 0.5 * 0.4 + 0.2 * UNSAT_FLAVOR2_F_OLD
+    assert np.isclose(fo, expected)
+    assert UNSAT_FLAVOR2_F_OLD == 1.0  # ":2" is always old -- pin the constant's value too
+
+
+def test_unsat_all_flavor2_matches_fully_old_tail():
+    # w2=1.0 (100% polyunsaturated) -- the flavor-split tail must predict
+    # exactly the same MID as an ordinary tail forced fully old (f_old=1.0),
+    # regardless of what (f_old_0, f_old_1) is supplied (their weight is 0).
+    spec = pc_unsat_spec(weights=(0.0, 0.0, 1.0))
+    a = np.array([0.5, 0.3, 0.2])
+    head = np.full(6, 1.0 / 6)
+
+    flavor_split = lipid_mid(spec, a, head, unsat_f_old=(0.9, 0.9), f_old=[0.7, 0.123])
+    ordinary_spec = LipidSpec(name=spec.name, tails=spec.tails, head_carbons=spec.head_carbons, head_class=spec.head_class, glycerol_carbons=spec.glycerol_carbons)
+    ordinary = lipid_mid(ordinary_spec, a, head, f_old=[0.7, 1.0])
+    assert np.allclose(flavor_split, ordinary)
+
+
+def test_unsat_pure_flavor0_matches_shared_pool_value():
+    # w0=1.0 -- the flavor-split tail's effective f_old is exactly f_old_0.
+    spec = pc_unsat_spec(weights=(1.0, 0.0, 0.0))
+    a = np.array([0.5, 0.3, 0.2])
+    head = np.full(6, 1.0 / 6)
+
+    flavor_split = lipid_mid(spec, a, head, unsat_f_old=(0.37, 0.81), f_old=[0.7, 0.0])
+    ordinary_spec = LipidSpec(name=spec.name, tails=spec.tails, head_carbons=spec.head_carbons, head_class=spec.head_class, glycerol_carbons=spec.glycerol_carbons)
+    ordinary = lipid_mid(ordinary_spec, a, head, f_old=[0.7, 0.37])
+    assert np.allclose(flavor_split, ordinary)
+
+
+def test_unsat_mixed_weights_matches_closed_form():
+    # A genuine 3-way mix must match calling the *unmodified* tail_mid with
+    # the closed-form effective f_old directly -- the load-bearing identity
+    # the whole design rests on (see the module docstring).
+    from lipiddeconv.model import unsat_effective_f_old
+
+    spec = pc_unsat_spec(weights=(0.3, 0.5, 0.2))
+    a = np.array([0.5, 0.3, 0.2])
+    head = np.full(6, 1.0 / 6)
+    unsat_f_old = (0.1, 0.6)
+
+    flavor_split = lipid_mid(spec, a, head, unsat_f_old=unsat_f_old, f_old=[0.7, -1.0])
+    fo_eff = unsat_effective_f_old((0.3, 0.5, 0.2), unsat_f_old)
+    tail0 = tail_mid(a, 16, f_old=0.7)
+    tail1 = tail_mid(a, 18, f_old=fo_eff)
+    from lipiddeconv.mid import convolve, normalize
+
+    expected = normalize(convolve(tail0, tail1, pad(head, 6), pad(delta(0, 4), 4)))
+    assert np.allclose(flavor_split, expected)
+
+
+def test_unsat_f_old_omitted_defaults_fully_new():
+    # Matches f_old's own default-to-0.0 convention: an omitted unsat_f_old
+    # means (0.0, 0.0), so a tail entirely in flavor :0 or :1 defaults to
+    # fully new (not old).
+    spec = pc_unsat_spec(weights=(1.0, 0.0, 0.0))
+    mid_omitted = lipid_mid(spec, LABELED_ACOA, delta(0, 6), f_old=[0.0, -1.0])
+    mid_explicit_zero = lipid_mid(spec, LABELED_ACOA, delta(0, 6), unsat_f_old=(0.0, 0.0), f_old=[0.0, -1.0])
+    assert np.allclose(mid_omitted, mid_explicit_zero)
+
+
+def test_unsat_lipid_mid_matches_jax_mirror():
+    from lipiddeconv import _jax_objective
+
+    spec = pc_unsat_spec(weights=(0.3, 0.5, 0.2))
+    a = np.array([0.5, 0.1, 0.4])
+    head = np.linspace(0.3, 0.05, 6)
+    head = head / head.sum()
+    unsat_f_old = (0.2, 0.7)
+    f_old = [0.4, -1.0]  # second entry ignored for the flavor-split tail
+
+    numpy_mid = lipid_mid(spec, a, head, unsat_f_old=unsat_f_old, f_old=f_old)
+    jax_mid = np.asarray(_jax_objective.lipid_mid(spec, a, head, unsat_f_old=unsat_f_old, f_old=f_old))
+    assert np.allclose(numpy_mid, jax_mid)
+
+
+def test_dominant_unsat_flavor():
+    from lipiddeconv.model import dominant_unsat_flavor
+
+    assert dominant_unsat_flavor((1.0, 0.0, 0.0)) == 0
+    assert dominant_unsat_flavor((0.0, 1.0, 0.0)) == 1
+    assert dominant_unsat_flavor((0.0, 0.0, 1.0)) == 2
+    assert dominant_unsat_flavor((0.2, 0.5, 0.3)) == 1  # largest weight wins, not purely one-hot

@@ -31,16 +31,12 @@ def _decaying_mid(h: int, rate: float, rng: np.random.Generator) -> np.ndarray:
 
 def _build_synthetic_dataset(noise_sd: float = 0.005, n_replicates: int = 3):
     a_true = np.array([0.55, 0.05, 0.40])
-    head_true = {
-        "PC": _decaying_mid(8, 0.5, RNG),
-        "PE": _decaying_mid(5, 0.4, RNG),
-        "TG": _decaying_mid(3, 0.6, RNG),
-    }
 
     tail_choices = [[14, 16], [16, 16], [16, 18], [18, 18], [12, 20], [14, 20], [12, 18]]
     tg_tail_choices = [[14, 16, 18], [16, 16, 18], [16, 18, 18], [12, 16, 20]]
     specs: dict[str, LipidSpec] = {}
     f_old_true: dict[str, list[float]] = {}
+    head_true: dict[str, np.ndarray] = {}  # per-lipid now, not per-class -- see LipidSpec.head_class's docstring
 
     lipid_defs = []
     for i, tails in enumerate(tail_choices):
@@ -54,10 +50,15 @@ def _build_synthetic_dataset(noise_sd: float = 0.005, n_replicates: int = 3):
         specs[name] = spec
         fo = 0.05 + 0.1 * (i % 3)
         f_old_true[name] = [fo] * len(tails)
+        # Each lipid gets its own independent head-group MID -- jitter the
+        # decay rate per lipid so same-class lipids aren't given identical
+        # (and thus trivially "shared-looking") ground truth.
+        rate = 0.3 + 0.1 * (i % 4)
+        head_true[name] = _decaying_mid(hc, rate, RNG)
 
     rows = []
     for name, spec in specs.items():
-        true_mid = lipid_mid(spec, a_true, head_true[spec.head_class], f_old=f_old_true[name])
+        true_mid = lipid_mid(spec, a_true, head_true[name], f_old=f_old_true[name])
         for rep in range(n_replicates):
             noisy = np.clip(true_mid + RNG.normal(scale=noise_sd, size=len(true_mid)), 0, None)
             noisy = noisy / noisy.sum()
@@ -92,9 +93,18 @@ def _build_synthetic_dataset(noise_sd: float = 0.005, n_replicates: int = 3):
 # but a substantial minority land near the wrong end of [0, 1]. The median
 # is a fair summary of "does this generally work"; a worst-case check would
 # just be measuring how bad the known-hard tail happens to be this run.
+#
+# "head" is looser than it used to be for the same reason: each lipid now
+# gets its own independently-fit head MID rather than sharing one pool
+# across a whole class (see LipidSpec.head_class's docstring), so a given
+# head simplex is pinned down by just that one lipid's own (noisy) data
+# instead of by every same-class lipid's combined evidence -- checked by
+# *median* absolute error across lipids for the same reason f_old is: a
+# worst-case check would mostly measure how bad the hardest lipid's own
+# data happens to be this run, not whether the mechanism generally works.
 _RECOVERY_TOL = {
-    "least_squares": {"a": 0.02, "head": 0.15, "f_old": 0.1},
-    "kl": {"a": 0.2, "head": 0.4, "f_old": 0.25},
+    "least_squares": {"a": 0.02, "head": 0.2, "f_old": 0.1},
+    "kl": {"a": 0.2, "head": 0.45, "f_old": 0.25},
 }
 
 
@@ -110,11 +120,9 @@ def test_synthetic_recovery(loss_kind):
         err = np.max(np.abs(a_fit - a_true))
         assert err < tol["a"], f"sample {sample}: acetyl-CoA MID error {err} exceeds {tol['a']} ({a_fit} vs {a_true})"
 
-    for cls, head_fit in result.struct["head"].items():
-        err = np.max(np.abs(head_fit - head_true[cls]))
-        assert err < tol["head"], (
-            f"head class {cls}: MID error {err} exceeds {tol['head']} ({head_fit} vs {head_true[cls]})"
-        )
+    head_errs = [np.max(np.abs(head_fit - head_true[lipid])) for lipid, head_fit in result.struct["head"].items()]
+    median_head_err = float(np.median(head_errs))
+    assert median_head_err < tol["head"], f"median head MID error {median_head_err} exceeds {tol['head']}"
 
     f_old_errs = [
         abs(fo_fit - fo_true)
@@ -172,7 +180,7 @@ def test_fit_handles_backbone_tail():
     config = FitConfig(n_starts=2, sigma_floor=0.01, seed=3, max_iter=1500)
     result = fit(dataset, config)
     assert result.success
-    fitted_head = result.struct["head"]["SM"]
+    fitted_head = result.struct["head"][spec.name]
     assert len(fitted_head) == len(head_true)
     assert fitted_head.sum() == pytest.approx(1.0, abs=1e-6)
 
@@ -197,6 +205,279 @@ def test_build_param_space_rejects_inconsistent_serine_lengths():
     dataset = Dataset(specs={"A": spec_a, "B": spec_b}, observations=pd.DataFrame(rows))
     with pytest.raises(ValueError, match="serine"):
         build_param_space(dataset, FitConfig())
+
+
+def _glycerolipid_dataset():
+    # PC-style: 16:0/18:1 tails + a separate 3-carbon glycerol backbone pool
+    # + 5-carbon phosphocholine head.
+    spec = LipidSpec(name="PC(16:0/18:1)", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3)
+    a_true = np.array([0.6, 0.05, 0.35])
+    glycerol_true = np.array([0.5, 0.2, 0.2, 0.1])
+    n = spec.head_carbons + 1
+    head_true = np.linspace(0.3, 0.02, n)
+    head_true = head_true / head_true.sum()
+    mid = lipid_mid(spec, a_true, head_true, glycerol=glycerol_true)
+    rows = [{"lipid_id": spec.name, "sample_id": "S1", "mass": i, "value": v, "replicate": "0"} for i, v in enumerate(mid)]
+    return Dataset(specs={spec.name: spec}, observations=pd.DataFrame(rows)), spec, head_true, glycerol_true
+
+
+def test_fit_handles_glycerol_backbone():
+    # End-to-end regression guard: build_param_space sizes the head and
+    # glycerol blocks correctly and the numpy/JAX lipid_mid implementations
+    # agree, for a spec with a glycerol backbone.
+    dataset, spec, head_true, glycerol_true = _glycerolipid_dataset()
+    config = FitConfig(n_starts=2, sigma_floor=0.01, seed=3, max_iter=1500)
+    result = fit(dataset, config)
+    assert result.success
+    fitted_head = result.struct["head"][spec.name]
+    assert len(fitted_head) == len(head_true)
+    assert fitted_head.sum() == pytest.approx(1.0, abs=1e-6)
+
+    assert result.struct["glycerol"] is not None
+    fitted_glycerol = result.struct["glycerol"]["S1"]
+    assert len(fitted_glycerol) == len(glycerol_true)
+    assert fitted_glycerol.sum() == pytest.approx(1.0, abs=1e-6)
+    glycerol_df = result.glycerol_table()
+    assert set(glycerol_df["sample_id"]) == {"S1"}
+    assert len(glycerol_df) == len(glycerol_true)
+
+
+def test_build_param_space_rejects_inconsistent_glycerol_lengths():
+    # A single shared glycerol pool per sample can only have one length --
+    # two glycerolipids disagreeing on glycerol_carbons must raise clearly.
+    spec_a = LipidSpec(name="A", tails=[16, 18], head_carbons=5, head_class="X", glycerol_carbons=3)
+    spec_b = LipidSpec(name="B", tails=[16, 18], head_carbons=5, head_class="Y", glycerol_carbons=2)
+    rows = [
+        {"lipid_id": "A", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+        {"lipid_id": "B", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+    ]
+    dataset = Dataset(specs={"A": spec_a, "B": spec_b}, observations=pd.DataFrame(rows))
+    with pytest.raises(ValueError, match="glycerol"):
+        build_param_space(dataset, FitConfig())
+
+
+def test_build_param_space_shares_one_glycerol_pool_across_head_classes():
+    # The whole point of this mechanism: glycerol-3-phosphate is one common
+    # metabolic pool, not specific to any one head-group class -- two
+    # different-head-class glycerolipids in the same sample must share a
+    # single glycerol-pool block, not get one each (unlike `head`, which is
+    # legitimately per-class).
+    spec_a = LipidSpec(name="A", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3)
+    spec_b = LipidSpec(name="B", tails=[16, 18], head_carbons=2, head_class="PE", glycerol_carbons=3)
+    rows = [
+        {"lipid_id": "A", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+        {"lipid_id": "B", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+    ]
+    dataset = Dataset(specs={"A": spec_a, "B": spec_b}, observations=pd.DataFrame(rows))
+    space = build_param_space(dataset, FitConfig())
+    glycerol_blocks = [b for b in space._blocks if b[0] == "glycerol"]
+    assert len(glycerol_blocks) == 1  # one shared block for S1, not one per head class
+    assert glycerol_blocks[0][1] == "S1"
+
+
+def test_build_param_space_head_is_per_lipid_not_per_class():
+    # The opposite of the glycerol/serine/unsat pools above: two lipids of
+    # the *same* head class must each get their own head block, not share
+    # one -- see LipidSpec.head_class's docstring.
+    spec_a = LipidSpec(name="A", tails=[16, 18], head_carbons=5, head_class="PC")
+    spec_b = LipidSpec(name="B", tails=[14, 16], head_carbons=5, head_class="PC")
+    rows = [
+        {"lipid_id": "A", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+        {"lipid_id": "B", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"},
+    ]
+    dataset = Dataset(specs={"A": spec_a, "B": spec_b}, observations=pd.DataFrame(rows))
+    space = build_param_space(dataset, FitConfig())
+    head_blocks = [b for b in space._blocks if b[0] == "head"]
+    assert len(head_blocks) == 2  # one per lipid, not one shared "PC" block
+    assert {b[1] for b in head_blocks} == {"A", "B"}
+
+
+def test_head_group_table_has_one_row_set_per_lipid_with_class_label():
+    spec_a = LipidSpec(name="PC(16:0/18:1)", tails=[16, 18], head_carbons=5, head_class="PC")
+    spec_b = LipidSpec(name="PC(16:0/16:0)", tails=[16, 16], head_carbons=5, head_class="PC")
+    a_true = np.array([0.6, 0.05, 0.35])
+    head_a = np.array([0.9, 0.05, 0.03, 0.01, 0.005, 0.005])
+    head_b = np.array([0.2, 0.2, 0.2, 0.2, 0.1, 0.1])
+    rows = []
+    for spec, head_true in [(spec_a, head_a), (spec_b, head_b)]:
+        mid = lipid_mid(spec, a_true, head_true, f_old=[0.3, 0.5])
+        rows.extend({"lipid_id": spec.name, "sample_id": "S1", "mass": i, "value": v, "replicate": "0"} for i, v in enumerate(mid))
+    dataset = Dataset(specs={spec_a.name: spec_a, spec_b.name: spec_b}, observations=pd.DataFrame(rows))
+    result = fit(dataset, FitConfig(n_starts=3, sigma_floor=0.01, seed=2, max_iter=1500))
+
+    ht = result.head_group_table()
+    assert set(ht.columns) == {"lipid_id", "head_class", "mass", "value"}
+    assert set(ht["lipid_id"]) == {spec_a.name, spec_b.name}
+    assert set(ht["head_class"]) == {"PC"}  # both lipids' class, purely a label now
+    # The two lipids' fitted head MIDs must be able to differ -- verifies
+    # they're not silently forced to the same shared pool.
+    fitted_a = result.struct["head"][spec_a.name]
+    fitted_b = result.struct["head"][spec_b.name]
+    assert not np.allclose(fitted_a, fitted_b, atol=0.05)
+
+
+def _unsat_dataset():
+    # PC-style: 16:0/18:1 tails, tail 1 (18 carbons) is flavor-split with a
+    # known (w0,w1,w2), drawing its old-fraction from the shared unsat pool.
+    spec = LipidSpec(
+        name="PC(16:0/18:1)",
+        tails=[16, 18],
+        head_carbons=5,
+        head_class="PC",
+        glycerol_carbons=3,
+        unsat_weights={1: (0.3, 0.5, 0.2)},
+    )
+    a_true = np.array([0.6, 0.05, 0.35])
+    head_true = np.array([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+    unsat_f_old_true = (0.2, 0.6)
+    mid = lipid_mid(spec, a_true, head_true, unsat_f_old=unsat_f_old_true, f_old=[0.4, -1.0])
+    rows = [{"lipid_id": spec.name, "sample_id": "S1", "mass": i, "value": v, "replicate": "0"} for i, v in enumerate(mid)]
+    return Dataset(specs={spec.name: spec}, observations=pd.DataFrame(rows)), spec, unsat_f_old_true
+
+
+def test_fit_handles_unsat_tail():
+    # End-to-end regression guard: build_param_space sizes the head and
+    # unsat_f_old blocks correctly and the numpy/JAX lipid_mid implementations
+    # agree, for a spec with a flavor-split tail.
+    dataset, spec, _unsat_f_old_true = _unsat_dataset()
+    config = FitConfig(n_starts=2, sigma_floor=0.01, seed=3, max_iter=1500)
+    result = fit(dataset, config)
+    assert result.success
+
+    assert result.struct["unsat_f_old"] is not None
+    fitted = result.struct["unsat_f_old"]["S1"]
+    assert len(fitted) == 2
+    assert all(0.0 <= v <= 1.0 for v in fitted)
+    unsat_df = result.unsat_f_old_table()
+    assert set(unsat_df["sample_id"]) == {"S1"}
+    assert set(unsat_df["flavor"]) == {0, 1}
+    assert len(unsat_df) == 2
+
+
+def test_build_param_space_sets_fit_unsat():
+    spec_a = LipidSpec(name="A", tails=[16, 18], head_carbons=5, head_class="PC", unsat_weights={1: (1.0, 0.0, 0.0)})
+    spec_b = LipidSpec(name="B", tails=[16, 18], head_carbons=5, head_class="PC")
+    rows = [{"lipid_id": "A", "sample_id": "S1", "mass": 0, "value": 1.0, "replicate": "0"}]
+    dataset_with = Dataset(specs={"A": spec_a}, observations=pd.DataFrame(rows))
+    dataset_without = Dataset(specs={"B": spec_b}, observations=pd.DataFrame([{**rows[0], "lipid_id": "B"}]))
+    assert build_param_space(dataset_with, FitConfig()).fit_unsat is True
+    assert build_param_space(dataset_without, FitConfig()).fit_unsat is False
+
+
+@pytest.mark.slow
+def test_fit_recovers_shared_unsat_pool_from_differently_weighted_tails():
+    # The identifiability claim this whole mechanism rests on: two lipids
+    # sharing one sample, each with a flavor-split 18-carbon tail but
+    # *different* known weight compositions, must jointly pin down the same
+    # (f_old_0, f_old_1) pool -- not each get an independent copy. If the
+    # sharing weren't doing anything, there'd be no reason the fit should
+    # land near the true shared values from noisy data.
+    a_true = np.array([0.55, 0.05, 0.40])
+    head_true = np.array([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+    unsat_f_old_true = (0.25, 0.75)
+    weights_a = (0.8, 0.2, 0.0)
+    weights_b = (0.2, 0.8, 0.0)
+
+    spec_a = LipidSpec(
+        name="A", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3, unsat_weights={1: weights_a}
+    )
+    spec_b = LipidSpec(
+        name="B", tails=[16, 18], head_carbons=5, head_class="PC", glycerol_carbons=3, unsat_weights={1: weights_b}
+    )
+    rng = np.random.default_rng(11)
+    rows = []
+    for spec, f_old_tail0 in [(spec_a, 0.4), (spec_b, 0.6)]:
+        true_mid = lipid_mid(spec, a_true, head_true, unsat_f_old=unsat_f_old_true, f_old=[f_old_tail0, -1.0])
+        for rep in range(3):
+            noisy = np.clip(true_mid + rng.normal(scale=0.004, size=len(true_mid)), 0, None)
+            noisy = noisy / noisy.sum()
+            for mass, value in enumerate(noisy):
+                rows.append(
+                    {"lipid_id": spec.name, "sample_id": "S1", "mass": mass, "value": value, "replicate": str(rep)}
+                )
+    obs = pd.DataFrame(rows).groupby(["lipid_id", "sample_id", "mass"], as_index=False).agg(
+        value=("value", "mean"), sigma=("value", "std")
+    )
+    obs["sigma"] = obs["sigma"].fillna(0.004)
+    dataset = Dataset(specs={"A": spec_a, "B": spec_b}, observations=obs)
+    dataset.validate()
+
+    config = FitConfig(n_starts=6, sigma_floor=0.005, seed=5, max_iter=3000)
+    result = fit(dataset, config)
+    assert result.success
+
+    fo0_fit, fo1_fit = result.struct["unsat_f_old"]["S1"]
+    assert abs(fo0_fit - unsat_f_old_true[0]) < 0.1, f"f_old_0: {fo0_fit} vs {unsat_f_old_true[0]}"
+    assert abs(fo1_fit - unsat_f_old_true[1]) < 0.1, f"f_old_1: {fo1_fit} vs {unsat_f_old_true[1]}"
+
+
+def test_composition_table_reports_effective_f_old_for_flavor_split_tails():
+    # Regression guard for the bug this fixes: composition_table() used to
+    # report a flavor-split tail's own dead/unused f_old free parameter
+    # (meaningless, since the forward model never reads it) instead of its
+    # actual effective old-fraction derived from the shared unsat pool.
+    dataset, spec, unsat_f_old_true = _unsat_dataset()
+    config = FitConfig(n_starts=2, sigma_floor=0.01, seed=3, max_iter=1500)
+    result = fit(dataset, config)
+
+    ct = result.composition_table()
+    assert set(ct.columns) == {"sample_id", "lipid_id", "tail", "pool", "old_fraction"}
+    assert set(ct["sample_id"]) == {"S1"}
+
+    row = ct[(ct["lipid_id"] == spec.name) & (ct["tail"] == 1)].iloc[0]
+    assert row["pool"] == "unsat:1"  # tail 1's weights (0.3, 0.5, 0.2) -> flavor 1 dominant
+    from lipiddeconv.model import unsat_effective_f_old
+
+    expected = unsat_effective_f_old(spec.unsat_weights_for(1), result.struct["unsat_f_old"]["S1"])
+    assert row["old_fraction"] == pytest.approx(expected)
+
+    row0 = ct[(ct["lipid_id"] == spec.name) & (ct["tail"] == 0)].iloc[0]
+    assert row0["pool"] == "f_old"  # tail 0 has no unsat_weights entry -- ordinary tail
+
+
+def test_composition_table_ordinary_tails_unaffected():
+    dataset, spec, _head_true, _serine_true = _sm_like_dataset()
+    config = FitConfig(n_starts=2, sigma_floor=0.01, seed=3, max_iter=1500)
+    result = fit(dataset, config)
+
+    ct = result.composition_table()
+    assert set(ct["pool"]) == {"f_old"}
+    assert set(ct["sample_id"]) == {"S1"}
+    assert len(ct) == len(spec.tails)
+
+
+def test_predictions_table_matches_predict():
+    dataset = _tiny_dataset()
+    config = FitConfig(n_starts=2, sigma_floor=0.01, seed=1, max_iter=1500)
+    result = fit(dataset, config)
+
+    pt = result.predictions_table()
+    assert set(pt.columns) == {"sample_id", "lipid_id", "mass", "observed", "predicted", "residual"}
+    assert len(pt) == len(dataset.observations)  # one row per observed mass channel, no duplication
+
+    lipid_id = next(iter(dataset.specs))
+    pred = result.predict(lipid_id, "S1")
+    for _, row in pt.iterrows():
+        assert row["predicted"] == pytest.approx(pred[int(row["mass"])])
+        assert row["residual"] == pytest.approx(row["predicted"] - row["observed"])
+
+
+def test_predictions_table_averages_duplicate_replicate_rows():
+    spec = LipidSpec(name="PC(16:0/16:0)", tails=[16, 16], head_carbons=8, head_class="PC")
+    a_true = np.array([0.6, 0.05, 0.35])
+    head_true = np.array([0.5, 0.2, 0.1, 0.1, 0.05, 0.02, 0.01, 0.01, 0.01])
+    mid = lipid_mid(spec, a_true, head_true)
+    rows = [
+        {"lipid_id": spec.name, "sample_id": "S1", "mass": i, "value": v, "replicate": str(rep)}
+        for rep in range(3)
+        for i, v in enumerate(mid)
+    ]
+    dataset = Dataset(specs={spec.name: spec}, observations=pd.DataFrame(rows))
+    result = fit(dataset, FitConfig(n_starts=1, sigma_floor=0.01, seed=0))
+
+    pt = result.predictions_table()
+    assert len(pt) == len(mid)  # one row per mass channel, not one per (mass, replicate)
+    assert pt["observed"].to_numpy() == pytest.approx(mid)  # 3 identical replicates average back to the same value
 
 
 def test_build_param_space_f_old_block_per_tail():
